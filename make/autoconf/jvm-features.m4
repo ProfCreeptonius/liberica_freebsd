@@ -318,6 +318,7 @@ AC_DEFUN_ONCE([JVM_FEATURES_CHECK_ZGC],
     if test "x$OPENJDK_TARGET_CPU" = "xx86_64"; then
       if test "x$OPENJDK_TARGET_OS" = "xlinux" || \
           test "x$OPENJDK_TARGET_OS" = "xwindows" || \
+          test "x$OPENJDK_TARGET_OS_ENV" = "xbsd.freebsd" || \
           test "x$OPENJDK_TARGET_OS" = "xmacosx"; then
         AC_MSG_RESULT([yes])
       else
