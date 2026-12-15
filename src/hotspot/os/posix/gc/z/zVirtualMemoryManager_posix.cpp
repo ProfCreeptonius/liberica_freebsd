@@ -35,7 +35,18 @@ void ZVirtualMemoryReserver::pd_register_callbacks(ZVirtualMemoryRegistry* regis
 }
 
 bool ZVirtualMemoryReserver::pd_reserve(zaddress_unsafe addr, size_t size) {
+#ifdef __FreeBSD__
+  // FreeBSD mmaps are NO_RESERVE by default (with overcommit disabled,
+  // they are accounted for, but still not actually backed), which is probably why
+  // that flag is not supported.
+  // To reserve memory, we should:
+  // MAP_GUARD: Just reserve a guard, don't map an object yet.
+  // MAP_FIXED: mmap exactly where I say.
+  // MAP_EXCL: Don't overwrite a previous mapping at this address.
+  const int flags = MAP_GUARD | MAP_FIXED | MAP_EXCL;
+#else
   const int flags = MAP_ANONYMOUS|MAP_PRIVATE|MAP_NORESERVE LINUX_ONLY(|MAP_FIXED_NOREPLACE);
+#endif
 
   void* const res = mmap((void*)untype(addr), size, PROT_NONE, flags, -1, 0);
   if (res == MAP_FAILED) {
