@@ -28,7 +28,11 @@
 
 class ZPhysicalMemoryBacking {
 private:
+#ifdef __APPLE__
   uintptr_t _base;
+#else
+  int       _fd;
+#endif
   bool      _initialized;
 
   bool commit_inner(zbacking_offset offset, size_t length) const;
