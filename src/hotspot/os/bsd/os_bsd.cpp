@@ -66,6 +66,7 @@
 #include "utilities/defaultStream.hpp"
 #include "utilities/events.hpp"
 #include "utilities/growableArray.hpp"
+#include "utilities/powerOfTwo.hpp"
 #include "utilities/vmError.hpp"
 #if INCLUDE_JFR
 #include "jfr/jfrEvents.hpp"
@@ -2126,9 +2127,157 @@ bool os::Bsd::hugetlbfs_sanity_check(bool warn, size_t page_size) {
 
 static size_t _large_page_size = 0;
 
-void os::large_page_init() {
+#ifdef __FreeBSD__
+
+// Large pages on FreeBSD are backed by shm_create_largepage(2) objects. Such
+// objects allocate all their (physically contiguous, non-pageable) pages when
+// sized with ftruncate(), so large page memory is reserved and committed up
+// front, like hugetlbfs on Linux (see can_commit_large_page_memory()).
+//
+// Unlike hugetlbfs, there is no preconfigured pool that limits this: pages are
+// taken from free memory on demand, or in case of the JVM, on startup.
+// A large page reservation, such as the whole Java heap, therefore occupies
+// its full size in physical memory immediately at startup, which makes
+// startup time much slower as the kernel works to satisfy the huge
+// allocation of all of -Xmx.
+
+// Returns the page size index (psind) for page_size, or -1 if page_size is
+// not a supported large page size.
+static int large_page_psind(size_t page_size) {
+  size_t sizes[MAXPAGESIZES];
+  const int nsizes = getpagesizes(sizes, MAXPAGESIZES);
+  for (int i = 1; i < nsizes; i++) {
+    if (sizes[i] == page_size) {
+      return i;
+    }
+  }
+  return -1;
 }
 
+// This function is here to test whether we can actually allocate a big page.
+// It's inspired by hugetlbfs_sanity_check.
+// It seems like this is the best way to diagnose whether large pages actually work.
+static bool large_page_sanity_check(size_t page_size) {
+  const int psind = large_page_psind(page_size);
+  if (psind < 0) {
+    return false;
+  }
+  const int fd = shm_create_largepage(SHM_ANON, O_RDWR, psind, SHM_LARGEPAGE_ALLOC_NOWAIT, S_IRUSR | S_IWUSR);
+  if (fd == -1) {
+    return false;
+  }
+  const bool ok = ftruncate(fd, page_size) == 0;
+  // This is the correct way to close a largepage file descriptor, see shm_open(2)
+  ::close(fd);
+  return ok;
+}
+
+void os::large_page_init() {
+  if (!UseLargePages) {
+    return;
+  }
+
+  size_t sizes[MAXPAGESIZES];
+  const int nsizes = getpagesizes(sizes, MAXPAGESIZES);
+
+  // Default to the smallest large page size (2M on amd64). Larger pages
+  // (1G) must be requested explicitly with LargePageSizeInBytes.
+  size_t large_page_size = nsizes > 1 ? sizes[1] : 0;
+  if (!FLAG_IS_DEFAULT(LargePageSizeInBytes) && LargePageSizeInBytes != 0) {
+    if (large_page_psind(LargePageSizeInBytes) > 0) {
+      large_page_size = LargePageSizeInBytes;
+      log_info(pagesize)("Using LargePageSizeInBytes: " EXACTFMT, EXACTFMTARGS(large_page_size));
+    } else {
+      log_info(pagesize)("LargePageSizeInBytes is not a valid large page size (" EXACTFMT "), "
+                         "using the default large page size: " EXACTFMT,
+                         EXACTFMTARGS(LargePageSizeInBytes), EXACTFMTARGS(large_page_size));
+    }
+  } else {
+    log_info(pagesize)("Using the default large page size: " EXACTFMT, EXACTFMTARGS(large_page_size));
+  }
+
+  if (large_page_size == 0 || !large_page_sanity_check(large_page_size)) {
+    if (!FLAG_IS_DEFAULT(UseLargePages)) {
+      warning("Large pages of size " EXACTFMT " are not available, disabling UseLargePages",
+              EXACTFMTARGS(large_page_size));
+    }
+    UseLargePages = false;
+    return;
+  }
+
+  _large_page_size = large_page_size;
+
+  // Register all supported large page sizes up to the chosen one. The base
+  // page size was already added in os::init().
+  for (int i = 1; i < nsizes; i++) {
+    if (sizes[i] <= _large_page_size) {
+      _page_sizes.add(sizes[i]);
+    }
+  }
+}
+
+char* os::pd_reserve_memory_special(size_t bytes, size_t alignment, size_t page_size, char* req_addr, bool exec) {
+  assert(UseLargePages, "only for large pages");
+  assert(page_size > os::vm_page_size(), "Must be a large page size");
+  assert(bytes >= page_size, "Shouldn't allocate large pages for small sizes");
+  assert(is_aligned(req_addr, MAX2(alignment, page_size)), "Must be");
+
+  const int psind = large_page_psind(page_size);
+  if (psind < 0) {
+    return nullptr;
+  }
+
+  const size_t large_bytes = align_down(bytes, page_size);
+  const size_t small_bytes = bytes - large_bytes;
+  const int prot = PROT_READ | PROT_WRITE | (exec ? PROT_EXEC : 0);
+
+  // Reserve an aligned range, at req_addr if given (failing if it is in use)
+  const size_t required_alignment = MAX2(alignment, page_size);
+  const int reserve_flags = (req_addr != nullptr)
+      ? (MAP_GUARD | MAP_FIXED | MAP_EXCL)
+      : (MAP_GUARD | MAP_ALIGNED(log2i_exact(required_alignment)));
+  char* const start = (char*)::mmap(req_addr, bytes, PROT_NONE, reserve_flags, -1, 0);
+  if (start == MAP_FAILED) {
+    log_debug(pagesize)("Failed to reserve large page range of %zu bytes (%s)", bytes, os::strerror(errno));
+    return nullptr;
+  }
+
+  // Back the large page aligned part with a large page object. The large page object is reference-count garbage collected.
+  // We don't use the file descriptor, so get rid of that reference. The mapping is a reference which
+  // keeps the object alive.
+  bool ok = false;
+  const int fd = shm_create_largepage(SHM_ANON, O_RDWR, psind, SHM_LARGEPAGE_ALLOC_DEFAULT, S_IRUSR | S_IWUSR);
+  if (fd != -1) {
+    ok = ftruncate(fd, large_bytes) == 0 &&
+         ::mmap(start, large_bytes, prot, MAP_SHARED | MAP_FIXED, fd, 0) == start;
+    ::close(fd);
+  }
+
+  // Back the remainder, if any, with small pages
+  if (ok && small_bytes > 0) {
+    ok = ::mmap(start + large_bytes, small_bytes, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) ==
+         start + large_bytes;
+  }
+
+  if (!ok) {
+    log_debug(pagesize)("Failed to commit %zu bytes of large pages (%s)", bytes, os::strerror(errno));
+    ::munmap(start, bytes);
+    return nullptr;
+  }
+
+  return start;
+}
+
+bool os::pd_release_memory_special(char* base, size_t bytes) {
+  assert(UseLargePages, "only for large pages");
+  // Plain munmap is sufficient
+  return pd_release_memory(base, bytes);
+}
+
+#else // !__FreeBSD__
+
+void os::large_page_init() {
+}
 
 char* os::pd_reserve_memory_special(size_t bytes, size_t alignment, size_t page_size, char* req_addr, bool exec) {
   fatal("os::reserve_memory_special should not be called on BSD.");
@@ -2140,12 +2289,15 @@ bool os::pd_release_memory_special(char* base, size_t bytes) {
   return false;
 }
 
+#endif // __FreeBSD__
+
 size_t os::large_page_size() {
   return _large_page_size;
 }
 
 bool os::can_commit_large_page_memory() {
-  // Does not matter, we do not support huge pages.
+  // FreeBSD: Large pages are immediately committed when reserved.
+  // Other BSDs: Does not matter, we do not support huge pages.
   return false;
 }
 

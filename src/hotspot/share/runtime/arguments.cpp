@@ -3667,7 +3667,8 @@ jint Arguments::parse(const JavaVMInitArgs* initial_cmd_args) {
             " names that are reserved for internal use.");
   }
 
-#if defined(_ALLBSD_SOURCE) || defined(AIX)  // UseLargePages is not yet supported on BSD and AIX.
+#if (defined(_ALLBSD_SOURCE) && !defined(__FreeBSD__)) || defined(AIX)
+  // UseLargePages is not yet supported on BSD, except FreeBSD, and AIX.
   UNSUPPORTED_OPTION(UseLargePages);
 #endif
 
